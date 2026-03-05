@@ -1,0 +1,279 @@
+/**
+ * @file SmartMedicineDispenser.ino
+ * @brief Main firmware for the Automatic RFID-Based Smart Medicine Dispenser
+ * 
+ * Hardware: ESP32
+ * Components:
+ *  - MFRC522 (RFID)
+ *  - DS3231 (RTC)
+ *  - 3x Servo Motors
+ *  - HC-SR04 (Ultrasonic)
+ *  - Buzzer
+ *  - 2x LEDs (Red, Green)
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <RTClib.h>
+#include <ESP32Servo.h>
+#include <WiFi.h>
+
+// --- PIN DEFINITIONS ---
+
+// RFID (MFRC522)
+#define SS_PIN 5
+#define RST_PIN 4
+
+// LEDs & Buzzer
+#define RED_LED 2
+#define GREEN_LED 15
+#define BUZZER_PIN 13
+
+// Ultrasonic (HC-SR04)
+#define TRIG_PIN 26
+#define ECHO_PIN 25
+
+// Servos
+#define SERVO1_PIN 14 // Top Servo: Medicine Selection
+#define SERVO2_PIN 27 // Bottom Servo: Dose Control
+#define SERVO3_PIN 12 // Push Servo: Medicine Output
+
+// --- GLOBAL OBJECTS ---
+MFRC522 rfid(SS_PIN, RST_PIN);
+RTC_DS3231 rtc;
+Servo servoTop;
+Servo servoBottom;
+Servo servoPush;
+
+// --- SYSTEM VARIABLES ---
+
+// Wi-Fi Credentials (Change these)
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+// Schedule Variables (In a real app, these come from Firebase/API)
+int alarmHour = 17;
+int alarmMinute = 5;
+int medicineType = 1; // 1=A, 2=B, 3=C
+int numTablets = 2;   // Dosage
+
+bool isAlarmActive = false;
+bool dispensingDone = false;
+
+// Function Prototypes
+void connectWiFi();
+void handleDispensing();
+bool verifyDrop();
+
+// Non-blocking buzzer variables
+unsigned long lastBuzzTime = 0;
+bool buzzerState = false;
+const int buzzInterval = 300; // ms between beeps
+
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize Pins
+  pinMode(RED_LED, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // Initialize Servos
+  servoTop.attach(SERVO1_PIN);
+  servoBottom.attach(SERVO2_PIN);
+  servoPush.attach(SERVO3_PIN);
+  
+  // Reset Servos to home positions
+  servoTop.write(0);
+  servoBottom.write(0);
+  servoPush.write(0);
+
+  // Initialize I2C & SPI
+  Wire.begin();
+  SPI.begin();
+
+  // Initialize RFID
+  rfid.PCD_Init();
+
+  // Initialize RTC
+  if (!rtc.begin()) {
+    Serial.println("RTC not found! Check wiring.");
+    while (1);
+  }
+
+  // NOTE: Uncomment this LINE ONCE to set the time, then re-upload with it commented out!
+  // rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+
+  // Connect to Wi-Fi
+  connectWiFi();
+
+  Serial.println("System Ready - Waiting for Scheduled Time...");
+}
+
+void loop() {
+  DateTime now = rtc.now();
+
+  // Every 5 seconds, print the time (optional, for debugging)
+  static unsigned long lastTimePrint = 0;
+  if (millis() - lastTimePrint > 5000) {
+    Serial.printf("Time: %02d:%02d:%02d\n", now.hour(), now.minute(), now.second());
+    lastTimePrint = millis();
+  }
+
+  // 1. Check Schedule
+  if (!isAlarmActive && !dispensingDone) {
+    if (now.hour() == alarmHour && now.minute() == alarmMinute) {
+      isAlarmActive = true;
+      Serial.println("ALARM! It's time for medicine.");
+    }
+  }
+
+  // 2. Alarm State Handling (Non-blocking buzzer so RFID is always responsive)
+  if (isAlarmActive) {
+    digitalWrite(RED_LED, HIGH);
+
+    // Non-blocking buzzer beep using millis()
+    if (millis() - lastBuzzTime >= buzzInterval) {
+      buzzerState = !buzzerState;
+      digitalWrite(BUZZER_PIN, buzzerState ? HIGH : LOW);
+      lastBuzzTime = millis();
+    }
+
+    // 3. Wait for RFID Scan (checked every loop cycle, not blocked by buzzer)
+    if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
+      Serial.println("Card Detected! Verifying...");
+      
+      // Stop the alarm
+      isAlarmActive = false;
+      digitalWrite(RED_LED, LOW);
+      digitalWrite(BUZZER_PIN, LOW); // Ensure buzzer is off
+      buzzerState = false;
+      
+      // Feedback: Green light
+      for(int i=0; i<3; i++) {
+        digitalWrite(GREEN_LED, HIGH);
+        delay(200);
+        digitalWrite(GREEN_LED, LOW);
+        delay(200);
+      }
+
+      // 4. Start Dispensing Process
+      handleDispensing();
+
+      rfid.PICC_HaltA(); // Stop reading
+      dispensingDone = true; // Prevent re-triggering immediately
+    }
+  }
+
+  // Reset flag when the minute passes (so it can trigger tomorrow)
+  if (now.minute() != alarmMinute) {
+    dispensingDone = false;
+  }
+
+  delay(10); // Small loop delay
+}
+
+// --- CORE FUNCTIONS ---
+
+void connectWiFi() {
+  Serial.print("Connecting to WiFi");
+  WiFi.begin(ssid, password);
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi Connected!");
+  } else {
+    Serial.println("\nWiFi Failed (Running Offline Mode)");
+  }
+}
+
+void handleDispensing() {
+  Serial.println("Starting Dispensing Mechanism...");
+
+  // STEP 1: Select Medicine Compartment (Top Servo)
+  // Assuming 0 deg=A, 60 deg=B, 120 deg=C (Adjust angles mechanically)
+  int angleA = 0, angleB = 60, angleC = 120;
+  
+  if (medicineType == 1)      servoTop.write(angleA);
+  else if (medicineType == 2) servoTop.write(angleB);
+  else if (medicineType == 3) servoTop.write(angleC);
+  
+  delay(1000); // Wait for servo to reach position
+
+  // STEP 2: Dose Control (Bottom Servo)
+  // 6 slots on the bottom disk. Each slot = 30 degrees (180/6) to stay within servo range.
+  int slotAngle = 30; // degrees per slot (adjust to match your disk)
+  int maxTablets = 6; // physical limit of the bottom disk
+  int tabletsToDispense = min(numTablets, maxTablets); // Safety cap
+
+  for (int pill = 0; pill < tabletsToDispense; pill++) {
+    int collectAngle = (pill + 1) * slotAngle; // Move to next slot
+    servoBottom.write(collectAngle);
+    delay(1000); // Wait for pill to drop from top to bottom
+    
+    // STEP 3: Verify Drop with Ultrasonic
+    bool dropped = verifyDrop();
+    if (!dropped) {
+      Serial.printf("Warning: Pill %d drop not detected! Retrying...\n", pill + 1);
+      // Jiggle servo slightly to help pill fall
+      servoBottom.write(collectAngle - 5);
+      delay(300);
+      servoBottom.write(collectAngle + 5);
+      delay(300);
+      servoBottom.write(collectAngle);
+      delay(500);
+    } else {
+      Serial.printf("Pill %d detected in slot!\n", pill + 1);
+    }
+  }
+
+  // STEP 4: Push pills out (Push Servo)
+  delay(1000);
+  servoPush.write(90); // Move arm out
+  delay(1000);
+  servoPush.write(0);  // Return arm
+  
+  // Return top and bottom servos to 0
+  servoTop.write(0);
+  servoBottom.write(0);
+  
+  Serial.println("Dispensing Complete! Please collect medicine.");
+
+  // Play success tone
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(1000);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+bool verifyDrop() {
+  // Ultrasonic reading to check if a pill passed through
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000); // 30ms timeout
+  float distance = (duration / 2.0) * 0.0343; // Convert to cm (use float for accuracy)
+
+  // If distance is less than normal empty distance, something fell
+  // NOTE: You must calibrate 'emptyDistance' for your physical built!
+  int emptyDistance = 10; // e.g., 10cm when no pill
+  
+  if (distance > 0 && distance < emptyDistance) {
+    return true; 
+  }
+  return false;
+}
